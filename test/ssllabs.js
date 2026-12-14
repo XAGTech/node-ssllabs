@@ -3,9 +3,58 @@
 
 require("should");
 var ssllabs = require("../lib/ssllabs.js");
-var async = require("async");
+var assert = require("node:assert/strict");
+var { EventEmitter } = require("node:events");
+var https = require("node:https");
+var { Readable } = require("node:stream");
+var { mock } = require("node:test");
+var { promisify } = require("node:util");
 
 describe("ssllabs", function () {
+
+	var expectedRequests;
+	var httpGet;
+
+	beforeEach(function () {
+		expectedRequests = [];
+		httpGet = mock.method(https, "get", function (options, onResponse) {
+			var requestUrl = new URL(options.path, options.protocol + "//" + options.hostname);
+			var expected = expectedRequests.shift();
+			assert.ok(expected, "Unexpected HTTPS request: " + requestUrl.href);
+			assert.equal(requestUrl.origin, "https://api.ssllabs.com");
+			assert.equal(requestUrl.pathname, "/api/v3/" + expected.endpoint);
+			for (var [key, value] of Object.entries(expected.query)) {
+				assert.equal(requestUrl.searchParams.get(key), value, "Query parameter: " + key);
+			}
+
+			var request = new EventEmitter();
+			var body = typeof expected.body === "string" ? expected.body : JSON.stringify(expected.body);
+			var response = Readable.from([Buffer.from(body)]);
+			response.statusCode = 200;
+			response.headers = {
+				"x-current-assessments": "0",
+				"x-max-assessments": "2"
+			};
+			response.once("end", function () {
+				request.emit("close");
+			});
+			queueMicrotask(function () {
+				onResponse(response);
+			});
+			return request;
+		});
+	});
+
+	afterEach(function () {
+		httpGet.mock.restore();
+		assert.deepEqual(expectedRequests.map(function (request) {
+			return request.endpoint;
+		}), [], "Expected HTTPS requests were not made");
+	});
+
+	function respond(endpoint, query, body) {
+		expectedRequests.push({ endpoint, query, body });
+	}
 
 	describe("analyze()", function () {
 
@@ -54,35 +103,26 @@ describe("ssllabs", function () {
 
 		});
 
-		it("should throw an error if maxAge parameter is not a positive integer", function (done) {
-			var options = {
-				host: "www.ssllabs.com",
-				fromCache: true,
-				maxAge: NaN
-			};
-			ssllabs.analyze.bind(null, options).should.throw();
-			options.maxAge = -1;
-			ssllabs.analyze.bind(null, options).should.throw();
-			options.maxAge = Infinity;
-			ssllabs.analyze.bind(null, options).should.throw();
-			options.maxAge = "x";
-			ssllabs.analyze.bind(null, options).should.throw();
-			options.maxAge = 1;
-			ssllabs.verifyOptions.bind(null, options).should.not.throw();
-			options.maxAge = 17532;
-			ssllabs.verifyOptions.bind(null, options).should.not.throw();
-			done();
+
+		it("should return an error for an invalid maxAge", async function () {
+			var analyze = promisify(ssllabs.analyze);
+			var options = { host: "example.com", fromCache: true };
+
+			for (var maxAge of [NaN, -1, Infinity, "x"]) {
+				options.maxAge = maxAge;
+				await assert.rejects(analyze(options), /maxAge parameter must be a positive integer/);
+			}
+			for (var validMaxAge of [1, 17532]) {
+				options.maxAge = validMaxAge;
+				assert.doesNotThrow(function () {
+					ssllabs.verifyOptions(options);
+				});
+			}
 		});
 
-		it("should throw an error if all parameter is not on, off, or done", function (done) {
-			var options = {
-				host: "www.ssllabs.com",
-				fromCache: true,
-				maxAge: 24,
-				all: "all"
-			};
-			ssllabs.analyze.bind(null, options).should.throw();
-			done();
+		it("should return an error if all is not on, off, or done", async function () {
+			await assert.rejects(promisify(ssllabs.analyze)({ host: "example.com", all: "all" }),
+				/all parameter must be a on, off, or done/);
 		});
 
 	});
@@ -246,303 +286,118 @@ describe("ssllabs", function () {
 	});
 
 	describe("library", function () {
-		// because most of these tests wait for network responses
-		this.timeout(16 * 1000);
-		this.slow(4 * 1000);
+		var info = {
+			criteriaVersion: "1",
+			currentAssessments: 0,
+			engineVersion: "1",
+			maxAssessments: 2,
+			messages: [],
+			newAssessmentCoolOff: 1000
+		};
+		var certs = "# Example Root\n# Subject: CN=Example Root\n# Key Type: RSA\n# Key Length: 2048\n" +
+			"# Not Before: 2020-01-01\n# Not After: 2030-01-01\n" +
+			"-----BEGIN CERTIFICATE-----\nAAAA\nBBBB\n-----END CERTIFICATE-----\n";
 
-		it("info() should check SSL Labs availability", function (done) {
-			ssllabs.info(function (err, info) {
-				if (err) {
-					return done(err);
-				}
-				try {
-					info.should.have.properties([
-						"criteriaVersion",
-						"currentAssessments",
-						"engineVersion",
-						"maxAssessments",
-						"messages",
-						"newAssessmentCoolOff"
-					]);
-					info.currentAssessments.should.be.a.Number;
-					info.maxAssessments.should.be.a.Number;
-					info.messages.should.be.an.Array;
-					info.newAssessmentCoolOff.should.be.a.Number;
-					done();
-				} catch (err) {
-					console.log(info);
-					done(err);
-				}
+		function readyAssessment(host) {
+			return { host, status: "READY", endpoints: [{ grade: "A" }] };
+		}
+
+		it("should check SSL Labs availability", async function () {
+			respond("info", {}, info);
+			assert.deepEqual(await promisify(ssllabs.info)(), info);
+		});
+
+		it("should invoke an assessment", async function () {
+			respond("analyze", { host: "example.com", startNew: "on", all: "done" }, { status: "DNS" });
+			var host = await promisify(ssllabs.analyze)({ host: "example.com", startNew: true, all: "done" });
+			assert.equal(host.status, "DNS");
+		});
+
+		it("should check assessment progress", async function () {
+			respond("analyze", { host: "example.com", startNew: null, all: "done" }, { status: "IN_PROGRESS" });
+			var host = await promisify(ssllabs.analyze)({ host: "example.com", all: "done" });
+			assert.equal(host.status, "IN_PROGRESS");
+		});
+
+		it("should retrieve known status codes", async function () {
+			var statusCodes = { statusDetails: { READY: "Ready" } };
+			respond("getStatusCodes", {}, statusCodes);
+			assert.deepEqual(await promisify(ssllabs.getStatusCodes)(), statusCodes);
+		});
+
+		it("should retrieve raw root certificates for the default trust store", async function () {
+			respond("getRootCertsRaw", { trustStore: "1", raw: null }, certs);
+			assert.equal(await promisify(ssllabs.getRootCertsRaw)(), certs);
+		});
+
+		it("should retrieve raw root certificates for the Windows trust store", async function () {
+			var windowsCerts = "# Trust Store: Windows\n" + certs;
+			respond("getRootCertsRaw", { trustStore: "5" }, windowsCerts);
+			assert.equal(await promisify(ssllabs.getRootCertsRaw)({ trustStore: 5 }), windowsCerts);
+		});
+
+		it("should parse root certificate metadata and PEM", async function () {
+			respond("getRootCertsRaw", { trustStore: "1" }, certs);
+			var [cert] = await promisify(ssllabs.getRootCerts)();
+			assert.deepEqual(cert, {
+				name: "Example Root",
+				subject: "CN=Example Root",
+				keyType: "RSA",
+				keyLength: 2048,
+				notBefore: new Date("2020-01-01"),
+				notAfter: new Date("2030-01-01"),
+				certificate: "-----BEGIN CERTIFICATE-----\nAAAA\nBBBB\n-----END CERTIFICATE-----"
 			});
 		});
 
-		it("should invoke assessment", function(done) {
-			var options;
-
-			options = {
-				all: "done",
-				host: "www.ssllabs.com",
-				startNew: false
-			};
-
-			ssllabs.analyze(options, function (err, host) {
-				if (err) {
-					return done(err);
-				}
-				try {
-					host.status.should.be.ok;
-					done();
-				} catch (err) {
-					console.log(host);
-					done(err);
-				}
+		it("should start an assessment and poll until it is ready", async function () {
+			var host = "example.com";
+			var delays = [];
+			var timers = mock.method(global, "setTimeout", function (callback, delay) {
+				delays.push(delay);
+				return setImmediate(callback);
 			});
+			try {
+				respond("info", {}, info);
+				respond("analyze", { host, startNew: "on", maxAge: null }, { status: "DNS" });
+				respond("analyze", { host, startNew: null }, { status: "IN_PROGRESS" });
+				respond("analyze", { host, startNew: null }, readyAssessment(host));
+
+				assert.deepEqual(await promisify(ssllabs.scan)({ host, startNew: true }), readyAssessment(host));
+				assert.deepEqual(delays, [5000, 10000]);
+			} finally {
+				timers.mock.restore();
+			}
 		});
 
-		it("should check progress", function(done) {
-			var options;
-
-			options = {
-				all: "done",
-				host: "www.ssllabs.com"
-			};
-
-			ssllabs.analyze(options, function (err, host) {
-				if (err) {
-					return done(err);
-				}
-				try {
-					host.status.should.be.ok;
-					done();
-				} catch (err) {
-					console.log(host);
-					done(err);
-				}
-			});
+		it("should request details for the specified endpoint IP address", async function () {
+			var endpoint = { ipAddress: "192.0.2.10", statusMessage: "Ready" };
+			respond("getEndpointData", { host: "example.com", s: endpoint.ipAddress, fromCache: "off" }, endpoint);
+			assert.deepEqual(await promisify(ssllabs.getEndpointData)({
+				host: "example.com", s: endpoint.ipAddress
+			}), endpoint);
 		});
 
-		it("should retrieve known status codes", function (done) {
-			ssllabs.getStatusCodes(function (err, statusCodes) {
-				if (err) {
-					return done(err);
-				}
-				try {
-					statusCodes.should.have.property("statusDetails");
-					done();
-				} catch (err) {
-					console.log(statusCodes);
-					done(err);
-				}
+		for (const host of ["example.com", "例え.example"]) {
+			it("should scan " + host + " using the hostname alone", async function () {
+				respond("info", {}, info);
+				respond("analyze", { host, fromCache: "on", maxAge: "24" }, readyAssessment(host));
+				assert.deepEqual(await promisify(ssllabs.scan)(host), readyAssessment(host));
 			});
-		});
+		}
 
-		it("should retrieve the (raw) root certificates used for trust validation", function (done) {
-			ssllabs.getRootCertsRaw(function (err, rootCertsRaw) {
-				if (err) {
-					return done(err);
-				}
-				try {
-					rootCertsRaw.should.be.ok;
-					rootCertsRaw.should.be.a.String;
-					done();
-				} catch (err) {
-					console.log(rootCertsRaw);
-					done(err);
-				}
-			});
-		});
+		it("should scan two hosts in parallel", async function () {
+			var scan = promisify(ssllabs.scan);
+			respond("info", {}, info);
+			respond("info", {}, info);
+			respond("analyze", { host: "first.example", startNew: "on" }, readyAssessment("first.example"));
+			respond("analyze", { host: "second.example", fromCache: "on" }, readyAssessment("second.example"));
 
-		it("should retrieve the (raw) root certificates (Windows) used for trust validation", function (done) {
-			ssllabs.getRootCertsRaw({ trustStore: 5 }, function (err, rootCertsRaw) {
-				if (err) {
-					return done(err);
-				}
-				try {
-					rootCertsRaw.should.be.ok;
-					rootCertsRaw.should.be.a.String;
-					rootCertsRaw.should.match(/Trust Store: Windows/);
-					done();
-				} catch (err) {
-					console.log(rootCertsRaw);
-					done(err);
-				}
-			});
-		});
-
-		it("should retrieve the root certificates used for trust validation", function (done) {
-			ssllabs.getRootCerts(function (err, certs) {
-				if (err) {
-					return done(err);
-				}
-				try {
-					certs.should.be.ok;
-					certs.should.be.an.Array;
-					var firstCert = certs[0];
-					firstCert.should.have.properties([
-						"name",
-						"subject",
-						"keyType",
-						"keyLength",
-						"notBefore",
-						"notAfter",
-						"certificate"
-					]);
-					firstCert.keyType.should.be.a.String;
-					firstCert.keyLength.should.be.a.Number;
-					firstCert.notBefore.should.be.a.Date;
-					firstCert.notAfter.should.be.a.Date;
-					firstCert.certificate.should.be.a.String;
-					done();
-				} catch (err) {
-					console.log(certs);
-					done(err);
-				}
-			});
-		});
-
-		it("should invoke analyze and poll until the assessment is finished (slow)", function (done) {
-			this.timeout(20 * 60 * 1000);
-			this.slow(2 * 60 * 1000);
-
-			var options = {
-				host: "www.facebook.com",
-				startNew: true
-			};
-
-			ssllabs.scan(options, function (err, host) {
-				if (err) {
-					done(err);
-					return;
-				}
-				try {
-					host.status.should.be.ok;
-					host.status.should.equal("READY");
-					host.endpoints.length.should.be.above(0);
-					host.endpoints.forEach(function (endpoint) {
-						endpoint.grade.should.be.ok;
-						endpoint.grade.should.not.be.empty;
-					});
-					done();
-				} catch (err) {
-					console.log(host);
-					done(err);
-				}
-			});
-		});
-
-		it("should retrieve detailed endpoint information", function (done) {
-			var options;
-
-			options = {
-				host: "www.ssllabs.com",
-				s: "64.41.200.100"
-			};
-
-			ssllabs.getEndpointData(options, function (err, endpoint) {
-				if (err) {
-					done(err);
-					return;
-				}
-				try {
-					endpoint.statusMessage.should.be.ok;
-					endpoint.ipAddress.should.equal("64.41.200.100");
-					done();
-				} catch (err) {
-					console.log(endpoint);
-					done(err);
-				}
-			});
-		});
-
-		it("should scan a host by just specifying the hostname (slow)", function (done) {
-			this.timeout(20 * 60 * 1000);
-			this.slow(2 * 60 * 1000);
-
-			ssllabs.scan("www.apple.com", function (err, host) {
-				if (err) {
-					done(err);
-					return;
-				}
-
-				try {
-					host.status.should.be.ok;
-					host.status.should.equal("READY");
-					host.endpoints.length.should.be.above(0);
-					host.endpoints.forEach(function (endpoint) {
-						endpoint.grade.should.be.ok;
-						endpoint.grade.should.not.be.empty;
-					});
-					done();
-				} catch (err) {
-					console.log(host);
-					done(err);
-				}
-			});
-		});
-
-		it("should scan a host with a Unicode domain name (slow)", function (done) {
-			this.timeout(20 * 60 * 1000);
-			this.slow(2 * 60 * 1000);
-
-			ssllabs.scan("互联网中心.中国", function (err, host) {
-				if (err) {
-					done(err);
-					return;
-				}
-				try {
-					host.status.should.be.ok;
-					host.status.should.equal("READY");
-					host.endpoints.length.should.be.above(0);
-					host.endpoints.forEach(function (endpoint) {
-						endpoint.grade.should.be.ok;
-						endpoint.grade.should.not.be.empty;
-					});
-					done();
-				} catch (err) {
-					console.log(host);
-					done(err);
-				}
-			});
-		});
-
-		it("should scan two hosts in parallel (slow)", function (done) {
-			this.timeout(20 * 60 * 1000);
-			this.slow(2 * 60 * 1000);
-
-			async.parallel([
-				function (callback) {
-					ssllabs.scan({host: "www.amazon.com", startNew: true}, function (err, host) {
-						if (err) {
-							callback(err);
-						}
-						try {
-							host.status.should.be.ok;
-							host.status.should.equal("READY");
-							host.host.should.equal("www.amazon.com");
-							callback(null, host);
-						} catch (err) {
-							console.log(host);
-							callback(err);
-						}
-					});
-				},
-				function (callback) {
-					ssllabs.scan("www.google.com", function (err, host) {
-						if (err) {
-							callback(err);
-						}
-						try {
-							host.status.should.be.ok;
-							host.status.should.equal("READY");
-							host.host.should.equal("www.google.com");
-							callback(null, host);
-						} catch (err) {
-							console.log(host);
-							callback(err);
-						}
-					});
-				}
-			], done);
+			var results = await Promise.all([
+				scan({ host: "first.example", startNew: true }),
+				scan("second.example")
+			]);
+			assert.deepEqual(results, [readyAssessment("first.example"), readyAssessment("second.example")]);
 		});
 
 	});
