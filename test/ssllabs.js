@@ -151,6 +151,34 @@ describe("ssllabs", function () {
 
 	});
 
+	describe("getRootCerts()", function () {
+
+		it("should normalize every certificate line ending to LF", function (done) {
+
+			var getRootCertsRaw = ssllabs.getRootCertsRaw;
+			var rawCert = "# Test root\n-----BEGIN CERTIFICATE-----\n" +
+				"AAAA\r\nBBBB\r\nCCCC\rDDDD\rEEEE\nFFFF\n-----END CERTIFICATE-----\n";
+			var expected = "-----BEGIN CERTIFICATE-----\nAAAA\nBBBB\nCCCC\nDDDD\nEEEE\nFFFF\n-----END CERTIFICATE-----";
+
+			ssllabs.getRootCertsRaw = function (options, callback) {
+				callback(null, rawCert);
+			};
+
+			try {
+				ssllabs.getRootCerts(function (err, certs) {
+					if (err) return done(err);
+					certs[0].name.should.equal("Test root");
+					certs[0].certificate.should.equal(expected);
+					done();
+				});
+			} finally {
+				ssllabs.getRootCertsRaw = getRootCertsRaw;
+			}
+
+		});
+
+	});
+
 	describe("normalizeOptions()", function () {
 		it("should accept string values and native values for options", function (done) {
 			var options = {
